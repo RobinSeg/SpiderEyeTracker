@@ -1,0 +1,19 @@
+venv\Scripts\activate
+
+python -m pip install --upgrade pip
+
+python -m pip install -r requirements.txt
+
+---
+
+python
+
+import cv2
+import mediapipe
+import pygame
+import numpy
+print("OK")
+
+---
+
+deactivate

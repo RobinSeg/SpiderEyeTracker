@@ -1,0 +1,18 @@
+---
+
+OK ICI c'est ma discussion avec les problèmes et perspectives.
+Je t'enverrai souvent ce texte avec de nouvelle chose d'écrite pour améliorer encore l'app.
+
+---
+
+probleme, les 2 yeux sont lié dans l'affichage, je veux que la detection de la forme soit independante de l'oeil, actuellement si je ferme un oeil sur les 2 ca n'affiche pas.
+Aussi je veux un 2eme affichage à coté avec ce que voit ma caméra et le squelette sur mes yeux paupieres, ce qui est detecté en gros
+-Detecter sourcils/haut joues
+-Ajouter calibrage pour yeux ouvert max et yeux fermé max (NOUVEAUX) ET Position de base (qui sera alors l'image de base non modifiée)
+-Definir squelette sur une image pour l'utiliser comme affichage
+-activer la caméra pour déterminer le squelette de base par rapport à mes yeux, ensuite utiliser ce squelette et bouger les points sur l'image pour adapter à l'image.
+-Fais en une appli entière avec option pour activer désactiver la caméra, activer désactiver l'image, et ajouter un recalibrage pour chaque oeil pour définir quand l'oeil est ouvert au max et quand il est fermé
+-Probleme quand je ferme les yeux les bords de l'image font bugger l'affichage avec des points blanc qui m'embete. (faire en sorte de rogner l'image de representation quand on a défini le nouveau squelette dessus)
+
+- il faut noter sur l'app toputes les touches fonctionnels pour chaque fonctionnalitées.
+- Aussi, j'aimerais pour désactiver quand je le souhate le tracking de la pupil, pour que seul la forme global soit changé mais en restant seulement face à moi.

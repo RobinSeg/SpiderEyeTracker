@@ -1,0 +1,580 @@
+"""
+Spidey Eyes Tracker
+====================
+Capture ta webcam, suit CHAQUE oeil INDEPENDAMMENT (paupieres + regard),
+les sourcils et le haut des joues via MediaPipe Face Landmarker (Tasks API
++ blendshapes), et affiche en temps reel deux "lentilles" animees facon
+masque Spider-Man.
+
+Fonctionnalites :
+  - Detection independante oeil gauche / oeil droit (fermer un seul oeil
+    ne ferme qu'une seule lentille).
+  - Detection des sourcils (fronce / leve) et du haut des joues (plisse).
+  - Calibrage personnel : appuie sur C pour mesurer TES yeux grand ouverts
+    puis TES yeux fermes, afin que la detection s'adapte a ta morphologie.
+    Sauvegarde dans eye_calibration.json, rechargee automatiquement.
+  - Deuxieme fenetre (OpenCV) TOUJOURS visible a cote, montrant la webcam
+    avec le squelette detecte (yeux, sourcils, joues).
+  - Mode d'affichage IMAGE (optionnel) : si eye_skeleton.json existe (cree
+    avec define_eye_skeleton.py), c'est TON image qui se deforme selon le
+    tracking, a la place de la forme vectorielle par defaut.
+
+Installation :
+    pip install opencv-python mediapipe pygame numpy
+
+Lancement :
+    python spidey_eyes.py
+
+Pour utiliser ta propre image (optionnel) :
+    python define_eye_skeleton.py chemin/vers/ton_oeil.png
+    puis relance simplement spidey_eyes.py
+
+Touches (fenetre principale active) :
+    ESC ou fermer la fenetre  -> quitter
+    D                         -> afficher/masquer la fenetre de debug
+    P                         -> afficher dans la console les scores bruts
+    C                         -> lancer le calibrage (yeux ouverts puis fermes)
+"""
+
+import os
+import json
+import time
+import urllib.request
+
+import cv2
+import numpy as np
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision as mp_vision
+import pygame
+
+# ----------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+WIN_W, WIN_H = 900, 480
+BG_COLOR = (12, 12, 15)
+LENS_COLOR = (235, 235, 235)
+OUTLINE_COLOR = (8, 8, 8)
+BROW_COLOR = (30, 30, 30)
+CAM_INDEX = 0
+
+MODEL_PATH = os.path.join(SCRIPT_DIR, "face_landmarker.task")
+MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+SKELETON_CONFIG_PATH = os.path.join(SCRIPT_DIR, "eye_skeleton.json")
+CALIBRATION_PATH = os.path.join(SCRIPT_DIR, "eye_calibration.json")
+
+SMOOTH_OPENNESS = 0.35
+SMOOTH_GAZE = 0.45
+SMOOTH_BROW = 0.4
+SMOOTH_CHEEK = 0.4
+
+GAZE_X_SIGN = 1
+GAZE_Y_SIGN = 1
+
+PRINT_DEBUG = False
+
+WIN_POS_X, WIN_POS_Y = 60, 60
+
+CALIB_PHASE_SECONDS = 3.0
+
+DEFAULT_CALIBRATION = {
+    "left": {"min": 0.0, "max": 1.0},
+    "right": {"min": 0.0, "max": 1.0},
+}
+
+# Anneaux / groupes de landmarks MediaPipe Face Mesh (478 points)
+LEFT_EYE_RING = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
+RIGHT_EYE_RING = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
+LEFT_IRIS = [474, 475, 476, 477]
+RIGHT_IRIS = [469, 470, 471, 472]
+LEFT_EYEBROW = [276, 283, 282, 295, 285, 300, 293, 334, 296, 336]
+RIGHT_EYEBROW = [46, 53, 52, 65, 55, 70, 63, 105, 66, 107]
+LEFT_CHEEK = [280, 330, 347]
+RIGHT_CHEEK = [50, 101, 118]
+
+
+def ensure_model():
+    if os.path.exists(MODEL_PATH):
+        return
+    print("Telechargement du modele face_landmarker.task (premiere utilisation)...")
+    urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+    print("Modele telecharge ->", MODEL_PATH)
+
+
+def blendshapes_to_dict(face_blendshapes):
+    if not face_blendshapes:
+        return {}
+    return {c.category_name: c.score for c in face_blendshapes[0]}
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+class Smoother:
+    def __init__(self, alpha, initial=0.0):
+        self.alpha = alpha
+        self.value = initial
+        self.initialized = False
+
+    def update(self, new_value):
+        if not self.initialized:
+            self.value = new_value
+            self.initialized = True
+        else:
+            self.value = self.alpha * self.value + (1 - self.alpha) * new_value
+        return self.value
+
+
+# ----------------------------------------------------------------------
+# Calibrage personnel (yeux grand ouverts / yeux fermes)
+# ----------------------------------------------------------------------
+def load_calibration():
+    if os.path.exists(CALIBRATION_PATH):
+        try:
+            with open(CALIBRATION_PATH) as f:
+                data = json.load(f)
+            if "left" in data and "right" in data:
+                print("Calibrage charge ->", CALIBRATION_PATH)
+                return data
+        except Exception as e:
+            print("Erreur de lecture du calibrage :", e)
+    return dict(DEFAULT_CALIBRATION)
+
+
+def save_calibration(calib):
+    with open(CALIBRATION_PATH, "w") as f:
+        json.dump(calib, f, indent=2)
+    print("Calibrage sauvegarde ->", CALIBRATION_PATH)
+
+
+def apply_calibration(raw_value, calib_side):
+    lo, hi = calib_side["min"], calib_side["max"]
+    if hi - lo < 1e-3:
+        return clamp(raw_value, 0.0, 1.6)
+    val = (raw_value - lo) / (hi - lo)
+    return clamp(val, 0.0, 1.6)
+
+
+# ----------------------------------------------------------------------
+# Rendu vectoriel (mode par defaut)
+# ----------------------------------------------------------------------
+def spidey_eye_points(cx, cy, width, height_scale, gaze_x, gaze_y, mirror=1):
+    half_w = width / 2
+    max_h = width * 0.65
+    steps = 20
+    top_pts, bottom_pts = [], []
+    peak_shift = clamp(gaze_x * 0.35, -0.3, 0.3) * mirror
+
+    for i in range(steps + 1):
+        t = i / steps
+        x = cx + mirror * (-half_w + t * width)
+        peak_t = 0.5 + peak_shift
+        d = abs(t - peak_t)
+        profile = max(0.0, 1 - (d / 0.6) ** 1.6)
+        asym_top = 1.0 - 0.15 * t
+        top_y = cy - max_h * height_scale * profile * asym_top - gaze_y * 8
+        bottom_profile = max(0.0, 1 - (d / 0.75) ** 1.8)
+        bottom_y = cy + max_h * height_scale * 0.55 * bottom_profile - gaze_y * 8
+        top_pts.append((x, top_y))
+        bottom_pts.append((x, bottom_y))
+
+    return top_pts + bottom_pts[::-1]
+
+
+def draw_eye_vector(surface, cx, cy, width, height_scale, gaze_x, gaze_y, mirror):
+    height_scale = max(0.03, height_scale)
+    pts = spidey_eye_points(cx, cy, width, height_scale, gaze_x, gaze_y, mirror)
+    if len(pts) >= 3:
+        pygame.draw.polygon(surface, LENS_COLOR, pts)
+        pygame.draw.polygon(surface, OUTLINE_COLOR, pts, width=4)
+
+
+def draw_eyebrow(surface, cx, cy, width, brow_height, brow_tilt, mirror):
+    half_w = width * 0.55
+    base_y = cy - width * 0.55 - brow_height * 22
+    steps = 12
+    pts = []
+    for i in range(steps + 1):
+        t = i / steps
+        x = cx + mirror * (-half_w + t * width)
+        arch = np.sin(t * np.pi) * (10 + brow_height * 6)
+        tilt = (t - 0.5) * brow_tilt * mirror * -14
+        y = base_y - arch + tilt
+        pts.append((x, y))
+    if len(pts) >= 2:
+        pygame.draw.lines(surface, BROW_COLOR, False, pts, width=8)
+
+
+# ----------------------------------------------------------------------
+# Rendu par image (mode "squelette perso", optionnel)
+# ----------------------------------------------------------------------
+def load_skeleton():
+    if not os.path.exists(SKELETON_CONFIG_PATH):
+        return None
+    try:
+        with open(SKELETON_CONFIG_PATH) as f:
+            cfg = json.load(f)
+        img_path = cfg["image_path"]
+        img = cv2.imread(img_path, cv2.IMREAD_UNCHANGED)
+        if img is None:
+            print("Squelette defini mais image introuvable :", img_path)
+            return None
+        if img.shape[2] == 3:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+        p = cfg["points"]
+        src = np.array([p["left"], p["top"], p["right"], p["bottom"]], dtype=np.float32)
+        w = img.shape[1]
+        img_flipped = cv2.flip(img, 1)
+        src_flipped = src.copy()
+        src_flipped[:, 0] = w - src_flipped[:, 0]
+        print("Mode IMAGE actif ->", img_path)
+        return {"img": img, "img_flipped": img_flipped, "src": src, "src_flipped": src_flipped}
+    except Exception as e:
+        print("Erreur de chargement du squelette :", e)
+        return None
+
+
+def compute_dst_quad(cx, cy, width, height_scale, gaze_x, gaze_y, mirror):
+    half_w = width / 2
+    max_h = width * 0.65
+    peak_shift = clamp(gaze_x * 0.35, -0.3, 0.3) * mirror
+    peak_t = 0.5 + peak_shift
+    x_left = cx - mirror * half_w
+    x_right = cx + mirror * half_w
+    x_peak = cx + mirror * (-half_w + peak_t * width)
+    y_center = cy - gaze_y * 8
+    y_top = cy - max_h * height_scale * 0.9 - gaze_y * 8
+    y_bottom = cy + max_h * height_scale * 0.5 - gaze_y * 8
+    return [(x_left, y_center), (x_peak, y_top), (x_right, y_center), (x_peak, y_bottom)]
+
+
+def draw_eye_image(surface, skeleton, cx, cy, width, height_scale, gaze_x, gaze_y, mirror):
+    height_scale = max(0.03, height_scale)
+    dst = compute_dst_quad(cx, cy, width, height_scale, gaze_x, gaze_y, mirror)
+    xs = [p[0] for p in dst]
+    ys = [p[1] for p in dst]
+    pad = 10
+    x0, y0 = min(xs) - pad, min(ys) - pad
+    x1, y1 = max(xs) + pad, max(ys) + pad
+    ow, oh = int(x1 - x0), int(y1 - y0)
+    if ow <= 0 or oh <= 0:
+        return
+    dst_local = np.array([(p[0] - x0, p[1] - y0) for p in dst], dtype=np.float32)
+    src_pts = skeleton["src_flipped"] if mirror == -1 else skeleton["src"]
+    img = skeleton["img_flipped"] if mirror == -1 else skeleton["img"]
+    try:
+        M = cv2.getPerspectiveTransform(src_pts, dst_local)
+        warped = cv2.warpPerspective(img, M, (ow, oh), flags=cv2.INTER_LINEAR,
+                                      borderMode=cv2.BORDER_TRANSPARENT)
+        warped = np.ascontiguousarray(warped)
+        surf = pygame.image.frombuffer(warped.tobytes(), (ow, oh), "BGRA")
+        surface.blit(surf, (int(x0), int(y0)))
+    except Exception:
+        draw_eye_vector(surface, cx, cy, width, height_scale, gaze_x, gaze_y, mirror)
+
+
+def draw_eye(surface, skeleton, cx, cy, width, height_scale, gaze_x, gaze_y, mirror):
+    if skeleton is not None:
+        draw_eye_image(surface, skeleton, cx, cy, width, height_scale, gaze_x, gaze_y, mirror)
+    else:
+        draw_eye_vector(surface, cx, cy, width, height_scale, gaze_x, gaze_y, mirror)
+
+
+# ----------------------------------------------------------------------
+# Debug overlay (fenetre camera, toujours visible)
+# ----------------------------------------------------------------------
+def draw_debug_overlay(frame, landmarks, w, h, info_lines):
+    dbg = frame.copy()
+
+    def ring_pts(ring):
+        return [(int(landmarks[i].x * w), int(landmarks[i].y * h)) for i in ring]
+
+    for ring, color in [(LEFT_EYE_RING, (0, 255, 0)), (RIGHT_EYE_RING, (0, 200, 255))]:
+        pts = ring_pts(ring)
+        cv2.polylines(dbg, [np.array(pts, dtype=np.int32)], isClosed=True, color=color, thickness=1)
+        for p in pts:
+            cv2.circle(dbg, p, 2, color, -1)
+
+    for iris, color in [(LEFT_IRIS, (0, 0, 255)), (RIGHT_IRIS, (255, 0, 0))]:
+        pts = ring_pts(iris)
+        cx = int(sum(p[0] for p in pts) / len(pts))
+        cy = int(sum(p[1] for p in pts) / len(pts))
+        cv2.circle(dbg, (cx, cy), 3, color, -1)
+
+    for brow, color in [(LEFT_EYEBROW, (0, 255, 255)), (RIGHT_EYEBROW, (255, 255, 0))]:
+        pts = ring_pts(brow)
+        cv2.polylines(dbg, [np.array(pts, dtype=np.int32)], isClosed=False, color=color, thickness=2)
+
+    for cheek, color in [(LEFT_CHEEK, (255, 0, 255)), (RIGHT_CHEEK, (255, 128, 0))]:
+        pts = ring_pts(cheek)
+        for p in pts:
+            cv2.circle(dbg, p, 3, color, -1)
+
+    y0 = 25
+    for line in info_lines:
+        cv2.putText(dbg, line, (10, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+        y0 += 20
+
+    cv2.putText(dbg, "Vert/Cyan=yeux  Jaune/Cyan clair=sourcils  Magenta/Orange=joues",
+                (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+    return dbg
+
+
+def draw_calib_banner_cv(frame, text, seconds_left):
+    h, w = frame.shape[:2]
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, h // 2 - 40), (w, h // 2 + 40), (0, 0, 0), -1)
+    frame = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
+    cv2.putText(frame, text, (20, h // 2 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+    cv2.putText(frame, f"{seconds_left:.1f} s", (20, h // 2 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+    return frame
+
+
+def draw_calib_banner_pygame(surface, font, text, seconds_left):
+    overlay = pygame.Surface((WIN_W, 90), pygame.SRCALPHA)
+    overlay.fill((0, 0, 0, 160))
+    surface.blit(overlay, (0, WIN_H // 2 - 45))
+    txt1 = font.render(text, True, (255, 255, 0))
+    txt2 = font.render(f"{seconds_left:.1f} s", True, (255, 255, 0))
+    surface.blit(txt1, (WIN_W // 2 - txt1.get_width() // 2, WIN_H // 2 - 35))
+    surface.blit(txt2, (WIN_W // 2 - txt2.get_width() // 2, WIN_H // 2 + 5))
+
+
+def main():
+    global PRINT_DEBUG
+
+    ensure_model()
+    skeleton = load_skeleton()
+    calib = load_calibration()
+
+    base_options = mp_python.BaseOptions(model_asset_path=MODEL_PATH)
+    options = mp_vision.FaceLandmarkerOptions(
+        base_options=base_options,
+        running_mode=mp_vision.RunningMode.VIDEO,
+        num_faces=1,
+        output_face_blendshapes=True,
+        output_facial_transformation_matrixes=False,
+    )
+    landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+
+    cap = cv2.VideoCapture(CAM_INDEX)
+    if not cap.isOpened():
+        print("Impossible d'ouvrir la webcam (index", CAM_INDEX, ")")
+        return
+
+    os.environ['SDL_VIDEO_WINDOW_POS'] = f"{WIN_POS_X},{WIN_POS_Y}"
+    pygame.init()
+    screen = pygame.display.set_mode((WIN_W, WIN_H))
+    pygame.display.set_caption("Spidey Eyes Tracker")
+    clock = pygame.time.Clock()
+    font = pygame.font.SysFont(None, 34)
+
+    smooth_open_l = Smoother(SMOOTH_OPENNESS, initial=1.0)
+    smooth_open_r = Smoother(SMOOTH_OPENNESS, initial=1.0)
+    smooth_gx_l = Smoother(SMOOTH_GAZE, initial=0.0)
+    smooth_gx_r = Smoother(SMOOTH_GAZE, initial=0.0)
+    smooth_gy_l = Smoother(SMOOTH_GAZE, initial=0.0)
+    smooth_gy_r = Smoother(SMOOTH_GAZE, initial=0.0)
+    smooth_brow_h_l = Smoother(SMOOTH_BROW, initial=0.0)
+    smooth_brow_h_r = Smoother(SMOOTH_BROW, initial=0.0)
+    smooth_brow_t_l = Smoother(SMOOTH_BROW, initial=0.0)
+    smooth_brow_t_r = Smoother(SMOOTH_BROW, initial=0.0)
+    smooth_cheek_l = Smoother(SMOOTH_CHEEK, initial=0.0)
+    smooth_cheek_r = Smoother(SMOOTH_CHEEK, initial=0.0)
+
+    debug_window = True
+    debug_positioned = False
+    running = True
+    start_time = time.time()
+
+    # --- Etat du calibrage ---
+    calib_state = "normal"  # normal | open | closed
+    calib_timer_end = 0.0
+    calib_samples = {"open": {"left": [], "right": []}, "closed": {"left": [], "right": []}}
+
+    while running:
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        timestamp_ms = int((time.time() - start_time) * 1000)
+        result = landmarker.detect_for_video(mp_image, timestamp_ms)
+
+        open_l, open_r = smooth_open_l.value, smooth_open_r.value
+        gx_l, gx_r = smooth_gx_l.value, smooth_gx_r.value
+        gy_l, gy_r = smooth_gy_l.value, smooth_gy_r.value
+        brow_h_l, brow_h_r = smooth_brow_h_l.value, smooth_brow_h_r.value
+        brow_t_l, brow_t_r = smooth_brow_t_l.value, smooth_brow_t_r.value
+        cheek_l, cheek_r = smooth_cheek_l.value, smooth_cheek_r.value
+
+        bs = blendshapes_to_dict(result.face_blendshapes)
+
+        if bs:
+            blink_l = bs.get("eyeBlinkLeft", 0.0)
+            blink_r = bs.get("eyeBlinkRight", 0.0)
+            squint_l = bs.get("eyeSquintLeft", 0.0)
+            squint_r = bs.get("eyeSquintRight", 0.0)
+            wide_l = bs.get("eyeWideLeft", 0.0)
+            wide_r = bs.get("eyeWideRight", 0.0)
+
+            # valeur brute (pre-calibrage), formule heuristique commune
+            raw_open_l_base = clamp(1.0 - blink_l - 0.4 * squint_l + 0.6 * wide_l, 0.0, 1.6)
+            raw_open_r_base = clamp(1.0 - blink_r - 0.4 * squint_r + 0.6 * wide_r, 0.0, 1.6)
+
+            look_in_l = bs.get("eyeLookInLeft", 0.0)
+            look_out_l = bs.get("eyeLookOutLeft", 0.0)
+            look_in_r = bs.get("eyeLookInRight", 0.0)
+            look_out_r = bs.get("eyeLookOutRight", 0.0)
+            look_up_l = bs.get("eyeLookUpLeft", 0.0)
+            look_down_l = bs.get("eyeLookDownLeft", 0.0)
+            look_up_r = bs.get("eyeLookUpRight", 0.0)
+            look_down_r = bs.get("eyeLookDownRight", 0.0)
+
+            raw_gx_l = clamp((look_in_l - look_out_l) * GAZE_X_SIGN, -1.0, 1.0)
+            raw_gx_r = clamp((look_out_r - look_in_r) * GAZE_X_SIGN, -1.0, 1.0)
+            raw_gy_l = clamp((look_down_l - look_up_l) * GAZE_Y_SIGN, -1.0, 1.0)
+            raw_gy_r = clamp((look_down_r - look_up_r) * GAZE_Y_SIGN, -1.0, 1.0)
+
+            brow_down_l = bs.get("browDownLeft", 0.0)
+            brow_down_r = bs.get("browDownRight", 0.0)
+            brow_outer_l = bs.get("browOuterUpLeft", 0.0)
+            brow_outer_r = bs.get("browOuterUpRight", 0.0)
+            brow_inner = bs.get("browInnerUp", 0.0)
+
+            raw_brow_h_l = clamp(brow_inner + brow_outer_l - brow_down_l, -1.0, 1.0)
+            raw_brow_h_r = clamp(brow_inner + brow_outer_r - brow_down_r, -1.0, 1.0)
+            raw_brow_t_l = clamp(brow_outer_l - brow_inner, -1.0, 1.0)
+            raw_brow_t_r = clamp(brow_outer_r - brow_inner, -1.0, 1.0)
+
+            raw_cheek_l = clamp(bs.get("cheekSquintLeft", 0.0), 0.0, 1.0)
+            raw_cheek_r = clamp(bs.get("cheekSquintRight", 0.0), 0.0, 1.0)
+
+            # --- Gestion du calibrage ---
+            if calib_state == "open":
+                calib_samples["open"]["left"].append(raw_open_l_base)
+                calib_samples["open"]["right"].append(raw_open_r_base)
+            elif calib_state == "closed":
+                calib_samples["closed"]["left"].append(raw_open_l_base)
+                calib_samples["closed"]["right"].append(raw_open_r_base)
+
+            # Application du calibrage (identite si non calibre)
+            raw_open_l = apply_calibration(raw_open_l_base, calib["left"])
+            raw_open_r = apply_calibration(raw_open_r_base, calib["right"])
+
+            open_l = smooth_open_l.update(raw_open_l)
+            open_r = smooth_open_r.update(raw_open_r)
+            gx_l = smooth_gx_l.update(raw_gx_l)
+            gx_r = smooth_gx_r.update(raw_gx_r)
+            gy_l = smooth_gy_l.update(raw_gy_l)
+            gy_r = smooth_gy_r.update(raw_gy_r)
+            brow_h_l = smooth_brow_h_l.update(raw_brow_h_l)
+            brow_h_r = smooth_brow_h_r.update(raw_brow_h_r)
+            brow_t_l = smooth_brow_t_l.update(raw_brow_t_l)
+            brow_t_r = smooth_brow_t_r.update(raw_brow_t_r)
+            cheek_l = smooth_cheek_l.update(raw_cheek_l)
+            cheek_r = smooth_cheek_r.update(raw_cheek_r)
+
+            open_l = max(0.03, open_l - cheek_l * 0.25)
+            open_r = max(0.03, open_r - cheek_r * 0.25)
+
+            if PRINT_DEBUG:
+                print(f"[G] open={open_l:.2f} gx={gx_l:.2f} brow={brow_h_l:.2f} cheek={cheek_l:.2f} | "
+                      f"[D] open={open_r:.2f} gx={gx_r:.2f} brow={brow_h_r:.2f} cheek={cheek_r:.2f}")
+
+            if debug_window and result.face_landmarks:
+                info = [
+                    f"Oeil G: open={open_l:.2f} gx={gx_l:.2f} gy={gy_l:.2f}",
+                    f"Oeil D: open={open_r:.2f} gx={gx_r:.2f} gy={gy_r:.2f}",
+                    f"Sourcil G: {brow_h_l:.2f}  Sourcil D: {brow_h_r:.2f}",
+                    f"Joue G: {cheek_l:.2f}  Joue D: {cheek_r:.2f}",
+                ]
+                dbg = draw_debug_overlay(frame, result.face_landmarks[0], w, h, info)
+                if calib_state != "normal":
+                    remaining = max(0.0, calib_timer_end - time.time())
+                    label = "OUVRE grand les yeux" if calib_state == "open" else "FERME les yeux"
+                    dbg = draw_calib_banner_cv(dbg, label, remaining)
+                cv2.imshow("Camera + Detection", dbg)
+                if not debug_positioned:
+                    cv2.moveWindow("Camera + Detection", WIN_POS_X + WIN_W + 20, WIN_POS_Y)
+                    debug_positioned = True
+
+        elif debug_window:
+            cv2.imshow("Camera + Detection", frame)
+            if not debug_positioned:
+                cv2.moveWindow("Camera + Detection", WIN_POS_X + WIN_W + 20, WIN_POS_Y)
+                debug_positioned = True
+
+        # --- Transitions du calibrage (basees sur le temps) ---
+        if calib_state == "open" and time.time() >= calib_timer_end:
+            calib_state = "closed"
+            calib_timer_end = time.time() + CALIB_PHASE_SECONDS
+            print("Calibrage : ferme les yeux...")
+        elif calib_state == "closed" and time.time() >= calib_timer_end:
+            for side in ("left", "right"):
+                opens = calib_samples["open"][side]
+                closeds = calib_samples["closed"][side]
+                if len(opens) >= 5 and len(closeds) >= 5:
+                    hi = float(np.percentile(opens, 90))
+                    lo = float(np.percentile(closeds, 10))
+                    if hi - lo > 0.05:
+                        calib[side] = {"min": lo, "max": hi}
+            save_calibration(calib)
+            print("Calibrage termine :", calib)
+            calib_state = "normal"
+
+        # --- Rendu Pygame ---
+        screen.fill(BG_COLOR)
+        eye_w = 220
+        cx_left, cx_right = WIN_W // 2 - 160, WIN_W // 2 + 160
+        cy = WIN_H // 2 + 20
+
+        draw_eye(screen, skeleton, cx_left, cy, eye_w, open_r, gx_r, gy_r, mirror=1)
+        draw_eye(screen, skeleton, cx_right, cy, eye_w, open_l, gx_l, gy_l, mirror=-1)
+
+        draw_eyebrow(screen, cx_left, cy, eye_w, brow_h_r, brow_t_r, mirror=1)
+        draw_eyebrow(screen, cx_right, cy, eye_w, brow_h_l, brow_t_l, mirror=-1)
+
+        if calib_state != "normal":
+            remaining = max(0.0, calib_timer_end - time.time())
+            label = "OUVRE grand les yeux" if calib_state == "open" else "FERME les yeux"
+            draw_calib_banner_pygame(screen, font, label, remaining)
+
+        pygame.display.flip()
+        clock.tick(30)
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+                elif event.key == pygame.K_d:
+                    debug_window = not debug_window
+                    if not debug_window:
+                        cv2.destroyWindow("Camera + Detection")
+                        debug_positioned = False
+                elif event.key == pygame.K_p:
+                    PRINT_DEBUG = not PRINT_DEBUG
+                    print("Debug console:", "ON" if PRINT_DEBUG else "OFF")
+                elif event.key == pygame.K_c and calib_state == "normal":
+                    calib_state = "open"
+                    calib_timer_end = time.time() + CALIB_PHASE_SECONDS
+                    calib_samples = {"open": {"left": [], "right": []}, "closed": {"left": [], "right": []}}
+                    print("Calibrage : ouvre grand les yeux...")
+
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            running = False
+
+    landmarker.close()
+    cap.release()
+    cv2.destroyAllWindows()
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()
